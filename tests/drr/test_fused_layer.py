@@ -9,7 +9,11 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from nanodrr.camera import make_k_inv, make_rt_inv
+from nanodrr.data.subject import Subject
+from nanodrr.drr import _fused, renderer
 from nanodrr.drr._fused import register_fused_op
+from nanodrr.drr.renderer import render
 
 B, N, S, D, H, W = 2, 6, 8, 5, 6, 7
 
@@ -108,3 +112,148 @@ def test_fake_implementations_match_the_real_ones():
     for x in (vol, M, src, tgt, step):
         x.requires_grad_()
     torch.library.opcheck(raymarch, (vol, lab, M, src, tgt, step, S, 1, W, False))
+
+
+def _cpu_render_setup(monkeypatch):
+    """Route CPU `render` calls through the reference `raymarch` custom op."""
+    monkeypatch.setitem(_fused.DEVICE_BACKENDS, "cpu", "reference")
+    monkeypatch.setattr(_fused, "FUSED_BACKENDS", ("reference",))
+    monkeypatch.setattr(renderer, "FUSED_BACKENDS", ("reference",))
+    monkeypatch.setattr(_fused, "load_backend", lambda name: raymarch)
+
+    size = 8
+    g = torch.Generator().manual_seed(0)
+    ramp = torch.linspace(0.0, 1.0, size).view(1, 1, 1, 1, size).expand(1, 1, size, size, size)
+    image = ramp + 0.1 * torch.rand(1, 1, size, size, size, generator=g)
+    v2w = torch.eye(4, dtype=torch.float32)
+    v2w[:3, 3] = -(size - 1) / 2
+    subject = Subject(
+        imagedata=image,
+        labeldata=torch.zeros_like(image),
+        voxel_to_world=v2w,
+        world_to_voxel=torch.linalg.inv(v2w),
+        voxel_to_grid=Subject._make_voxel_to_grid(image.shape),
+        isocenter=torch.zeros(3, dtype=torch.float32),
+        max_label=0,
+        convert_to_mu=False,
+    )
+    h, w = 4, 4
+    k_inv = make_k_inv(100.0, 1.0, 1.0, 0.0, 0.0, h, w)
+    rt_inv = make_rt_inv(torch.tensor([[5.0, -3.0, 8.0]]), torch.tensor([[1.0, 40.0, -2.0]]), "AP", torch.zeros(3))
+    sdd = torch.tensor([100.0])
+    return subject, k_inv, rt_inv, sdd, h, w
+
+
+@pytest.mark.parametrize("backend", ["reference", "auto"])
+@pytest.mark.parametrize("zero_tangent", [False, True])
+def test_forward_ad_guard_rejects_pose_tangents_on_cpu(monkeypatch, backend, zero_tangent):
+    subject, k_inv, rt_inv, sdd, h, w = _cpu_render_setup(monkeypatch)
+    d_rt = torch.zeros_like(rt_inv)
+    if not zero_tangent:
+        d_rt[0, 0, 3] = 2.0
+
+    def f(rt):
+        return render(subject, k_inv, rt, sdd, h, w, n_samples=S, backend=backend)
+
+    with pytest.raises(NotImplementedError, match=r"reference.*backend='torch'"):
+        torch.func.jvp(f, (rt_inv,), (d_rt,))
+
+    with pytest.raises(NotImplementedError, match=r"reference.*backend='torch'"):
+        torch.func.jacfwd(f)(rt_inv)
+
+    with torch.autograd.forward_ad.dual_level():
+        rt_dual = torch.autograd.forward_ad.make_dual(rt_inv, d_rt)
+        with pytest.raises(NotImplementedError, match=r"reference.*backend='torch'"):
+            f(rt_dual)
+
+
+def test_forward_ad_guard_rejects_all_differentiable_inputs_on_cpu(monkeypatch):
+    subject, k_inv, rt_inv, sdd, h, w = _cpu_render_setup(monkeypatch)
+
+    with pytest.raises(NotImplementedError, match="reference"):
+        torch.func.jvp(
+            lambda k: render(subject, k, rt_inv, sdd, h, w, n_samples=S, backend="reference"),
+            (k_inv,),
+            (torch.zeros_like(k_inv),),
+        )
+
+    with pytest.raises(NotImplementedError, match="reference"):
+        torch.func.jvp(
+            lambda s: render(subject, k_inv, rt_inv, s, h, w, n_samples=S, backend="reference"),
+            (sdd,),
+            (torch.zeros_like(sdd),),
+        )
+
+    def render_with_vol(hu):
+        subj = Subject(
+            imagedata=hu,
+            labeldata=subject.label,
+            voxel_to_world=subject.voxel_to_world,
+            world_to_voxel=subject.world_to_voxel,
+            voxel_to_grid=subject.voxel_to_grid,
+            isocenter=subject.isocenter,
+            max_label=0,
+            convert_to_mu=False,
+        )
+        return render(subj, k_inv, rt_inv, sdd, h, w, n_samples=S, backend="reference")
+
+    with pytest.raises(NotImplementedError, match="reference"):
+        torch.func.jvp(render_with_vol, (subject._image_hu,), (torch.zeros_like(subject._image_hu),))
+
+    src = torch.zeros(1, 1, 3)
+    tgt = torch.randn(1, h * w, 3)
+    with pytest.raises(NotImplementedError, match="reference"):
+        torch.func.jvp(
+            lambda s: render(subject, k_inv, rt_inv, sdd, h, w, n_samples=S, src=s, tgt=tgt, backend="reference"),
+            (src,),
+            (torch.zeros_like(src),),
+        )
+
+
+def test_forward_ad_guard_holds_under_torch_compile_on_cpu(monkeypatch):
+    subject, k_inv, rt_inv, sdd, h, w = _cpu_render_setup(monkeypatch)
+    d_rt = torch.zeros_like(rt_inv)
+    d_rt[0, 0, 3] = 2.0
+
+    def f(rt):
+        return render(subject, k_inv, rt, sdd, h, w, n_samples=S, backend="auto")
+
+    # Ordinary forward, backward, and jvp on an unrelated tensor still work under torch.compile
+    torch._dynamo.reset()
+    f_fg = torch.compile(f, fullgraph=True)
+    rt_req = rt_inv.clone().requires_grad_(True)
+    f_fg(rt_req).sum().backward()
+    assert rt_req.grad is not None
+
+    torch._dynamo.reset()
+    z = torch.tensor([1.0])
+    _, dz = torch.compile(lambda z_, dz_: torch.func.jvp(lambda a: f(rt_inv) + a, (z_,), (dz_,)))(
+        z, torch.ones_like(z)
+    )
+    torch.testing.assert_close(dz, torch.ones(1, 1, h, w))
+
+    # Warmed-up compiled `f` must not bypass the guard in jvp, jacfwd, or dual_level
+    torch._dynamo.reset()
+    f_c = torch.compile(f)
+    assert f_c(rt_inv).shape == (1, 1, h, w)
+
+    with pytest.raises(NotImplementedError, match="reference"):
+        torch.func.jvp(f_c, (rt_inv,), (d_rt,))
+    with pytest.raises(NotImplementedError, match="reference"):
+        torch.func.jacfwd(f_c)(rt_inv)
+
+    # Specifically guard the case where `f_c` is first traced inside `dual_level()` with a non-dual tensor
+    torch._dynamo.reset()
+    f_c2 = torch.compile(f)
+    with torch.autograd.forward_ad.dual_level():
+        assert f_c2(rt_inv).shape == (1, 1, h, w)
+        rt_dual = torch.autograd.forward_ad.make_dual(rt_inv, d_rt)
+        with pytest.raises(NotImplementedError, match="reference"):
+            f_c2(rt_dual)
+
+    torch._dynamo.reset()
+    with pytest.raises(NotImplementedError, match="reference"):
+        torch.compile(lambda rt, drt: torch.func.jvp(f, (rt,), (drt,)))(rt_inv, d_rt)
+    torch._dynamo.reset()
+    with pytest.raises(NotImplementedError, match="reference"):
+        torch.compile(lambda rt: torch.func.jacfwd(f)(rt))(rt_inv)

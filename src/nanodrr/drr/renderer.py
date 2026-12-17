@@ -58,7 +58,8 @@ def render(
             `"triton"` on CUDA or `"metal"` on MPS with fp32/fp16/bf16 when eligible
             and `"torch"` otherwise. The backends agree to float32 sampling precision
             (~1e-5) and assume an affine `rt_inv`; `"triton"` and `"metal"` have no
-            double backward.
+            double backward or forward-mode AD (use `backend="torch"` or reverse-mode
+            autodiff instead).
 
     Returns:
         Rendered synthetic radiograph. Shape is `(B, C, H, W)` where `C` is

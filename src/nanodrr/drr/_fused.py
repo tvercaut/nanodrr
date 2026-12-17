@@ -190,6 +190,32 @@ def register_fused_op(name: str, op_name: str, forward: Callable, backward: Call
     return raymarch
 
 
+def _check_no_dual_tangents(backend: str, *tensors: torch.Tensor) -> None:
+    for tensor in tensors:
+        _, tangent = torch.autograd.forward_ad.unpack_dual(tensor)
+        if tangent is not None:
+            raise NotImplementedError(
+                f"Forward-mode AD is not supported on the {backend} backend; "
+                "use backend='torch' or reverse-mode autodiff"
+            )
+
+
+@torch.compiler.disable
+def _reject_forward_ad_eager(backend: str, *tensors: torch.Tensor) -> None:
+    """Run the dual-tensor check eagerly so Dynamo cannot cache away `unpack_dual` inside `dual_level`."""
+    _check_no_dual_tangents(backend, *tensors)
+
+
+def _reject_forward_ad(backend: str, *tensors: torch.Tensor) -> None:
+    """Reject tensors carrying forward-mode AD tangents before calling a fused custom op."""
+    # Inside `dual_level`, Dynamo's tensor guards do not distinguish dual from non-dual inputs;
+    # check eagerly there while keeping ordinary and reverse-mode `fullgraph=True` intact.
+    if torch.autograd.forward_ad._current_level >= 0:
+        _reject_forward_ad_eager(backend, *tensors)
+    else:
+        _check_no_dual_tangents(backend, *tensors)
+
+
 def render_fused(
     backend: str,
     subject: Subject,
@@ -216,6 +242,9 @@ def render_fused(
     B = max(rt_inv.shape[0], tgt.shape[0])
     if not fused_supported(subject, B, height * width):
         raise ValueError("inputs exceed the fused kernel's limits; use backend='torch'")
+
+    # Check raw inputs before any compiled ops (`world_to_voxel @ rt_inv`, `.contiguous()`) strip duals
+    _reject_forward_ad(backend, subject.image, subject.world_to_voxel, rt_inv, src, tgt, step_size)
 
     # reshape (a view) rather than [0, 0]: its backward is a view too, whereas select's backward
     # materializes a full-volume zero tensor. Half-precision volumes are read in place and
